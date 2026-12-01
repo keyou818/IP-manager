@@ -1,7 +1,11 @@
-from flask import Flask, request, redirect, url_for, render_template_string, session
+from flask import Flask, request, redirect, url_for, render_template_string, session, Response
 import sqlite3
 import ipaddress
 import os
+import csv
+import io
+import zipfile
+from urllib.parse import quote
 
 app = Flask(__name__)
 # 必须设置一个 secret_key 用于加密 session
@@ -89,6 +93,8 @@ HTML_TEMPLATE = """
         .btn-small { padding: 4px 8px; font-size: 12px; }
         .btn-success { background: #28a745; }
         .btn-success:hover { background: #218838; }
+        .btn-info { background: #17a2b8; }
+        .btn-info:hover { background: #138496; }
         .btn-logout { background: #6c757d; }
 
         table { width: 100%; border-collapse: collapse; margin-top: 10px; font-size: 14px;}
@@ -149,6 +155,7 @@ HTML_TEMPLATE = """
                     </td>
                     <td>
                         <a href="/?sub_id={{ sub[0] }}"><button type="button" class="btn-small btn-success">查看</button></a>
+                        <a href="/export?sub_id={{ sub[0] }}"><button type="button" class="btn-small btn-info">导出</button></a>
                         <form method="POST" action="/delete_subnet/{{ sub[0] }}" style="margin:0; display:inline;">
                             <button type="submit" class="btn-danger btn-small" onclick="return confirm('删除网段会连带删除其下所有IP记录，确定？')">删</button>
                         </form>
@@ -162,13 +169,21 @@ HTML_TEMPLATE = """
     </div>
 
     <div class="card">
-        <div style="display: flex; justify-content: space-between; align-items: center;">
-            <h3 id="list-title">
+        <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; margin-top: -5px; margin-bottom: 20px;">
+            <h3 id="list-title" style="margin: 0;">
                 💻 {% if current_sub %} 当前显示：{{ current_sub[2] }} {% if current_sub[1] %}(VLAN {{ current_sub[1] }}){% endif %} 的 IP 列表 {% else %} 所有登记的 IP 列表 {% endif %}
             </h3>
-            <a href="/" style="text-decoration: none;" id="btn-back-all" style="display: {{ 'inline' if current_sub_id else 'none' }};">
-                <button type="button" style="background: #6c757d;">返回全部列表</button>
-            </a>
+            <div style="display: flex; gap: 8px; align-items: center;">
+                <a href="/export{% if current_sub_id %}?sub_id={{ current_sub_id }}{% endif %}" id="btn-export" style="text-decoration: none;">
+                    <button type="button" class="btn-success">⬇ 导出当前列表 (CSV)</button>
+                </a>
+                <a href="/export_zip" style="text-decoration: none;">
+                    <button type="button" class="btn-info">📦 按网段批量导出 (ZIP)</button>
+                </a>
+                <a href="/" style="text-decoration: none; display: {{ 'inline' if current_sub_id else 'none' }};" id="btn-back-all">
+                    <button type="button" style="background: #6c757d;">返回全部列表</button>
+                </a>
+            </div>
         </div>
 
         <form method="POST" action="/add_ip" class="form-group">
@@ -224,6 +239,7 @@ HTML_TEMPLATE = """
 
         const titleEl = document.getElementById('list-title');
         const btnBack = document.getElementById('btn-back-all');
+        const btnExport = document.getElementById('btn-export');
         const selectEl = document.getElementById('subnet-select');
 
         if (subId) {
@@ -233,6 +249,10 @@ HTML_TEMPLATE = """
         } else {
             titleEl.innerHTML = `💻 所有登记的 IP 列表`;
             btnBack.style.display = 'none';
+        }
+
+        if (btnExport) {
+            btnExport.href = subId ? `/export?sub_id=${subId}` : `/export`;
         }
 
         fetch(`/api/get_ips?sub_id=${subId || ''}`)
@@ -319,6 +339,66 @@ def get_subnet_by_id(sub_id):
     return sub
 
 
+# ---------- 导出相关辅助函数 ----------
+
+def _ip_sort_key(ip_str):
+    """让 IP 按数值大小排序，而不是按字符串排序"""
+    try:
+        obj = ipaddress.ip_address(ip_str)
+        return (obj.version, int(obj))
+    except (ValueError, TypeError):
+        return (9, 0)
+
+
+def _vlan_sort_key(v):
+    """VLAN 排序：数字按大小，非数字排后面按字符串"""
+    v = (v or '').strip()
+    return (0, int(v)) if v.isdigit() else (1, v)
+
+
+def _safe_filename(name):
+    """去掉 Windows 文件名非法字符"""
+    for ch in '<>:"/\\|?*':
+        name = name.replace(ch, '_')
+    return name.strip() or 'export'
+
+
+def get_export_records(sub_id=None):
+    """导出用数据：VLAN, 网段, IP, 使用人, 备注"""
+    conn = sqlite3.connect(DATABASE)
+    c = conn.cursor()
+    sql = """SELECT subnets.vlan_id, subnets.cidr, ip_records.ip,
+                    ip_records.owner, ip_records.remark
+             FROM ip_records
+             LEFT JOIN subnets ON ip_records.sub_id = subnets.id"""
+    params = ()
+    if sub_id:
+        sql += " WHERE ip_records.sub_id = ?"
+        params = (sub_id,)
+    c.execute(sql, params)
+    rows = c.fetchall()
+    conn.close()
+    rows.sort(key=lambda r: (_vlan_sort_key(r[0]), r[1] or '', _ip_sort_key(r[2])))
+    return rows
+
+
+def build_csv_bytes(rows):
+    """生成带 BOM 的 CSV（Excel 打开不乱码）"""
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(['VLAN', '网段', 'IP地址', '使用人/设备', '备注'])
+    for r in rows:
+        writer.writerow([r[0] or '', r[1] or '', r[2] or '', r[3] or '', r[4] or ''])
+    return buf.getvalue().encode('utf-8-sig')
+
+
+def csv_response(data, filename):
+    """用 filename* 传中文名，不依赖 Flask 版本参数名"""
+    resp = Response(data, mimetype='text/csv')
+    resp.headers['Content-Disposition'] = f"attachment; filename*=UTF-8''{quote(filename)}"
+    return resp
+
+
 # 1. 登录拦截器：任何页面请求前先检查是否已登录
 @app.before_request
 def require_login():
@@ -378,6 +458,56 @@ def api_get_ips():
             'cidr': row[5]
         })
     return result
+
+
+# ---------- 导出路由 ----------
+
+@app.route('/export')
+def export_ips():
+    """导出当前筛选的网段（不传 sub_id 则导出全部）"""
+    sub_id = request.args.get('sub_id', type=int)
+    rows = get_export_records(sub_id)
+
+    if sub_id:
+        sub = get_subnet_by_id(sub_id)
+        if sub:
+            prefix = f"VLAN{sub[1]}_" if sub[1] else ""
+            filename = f"IP台账_{prefix}{_safe_filename(sub[2])}.csv"
+        else:
+            filename = "IP台账_网段.csv"
+    else:
+        filename = "IP台账_全部.csv"
+
+    return csv_response(build_csv_bytes(rows), filename)
+
+
+@app.route('/export_zip')
+def export_zip():
+    """按网段批量导出，ZIP 内按 VLAN 分目录，并附带一份总表"""
+    conn = sqlite3.connect(DATABASE)
+    c = conn.cursor()
+    c.execute("SELECT id, vlan_id, cidr FROM subnets")
+    subnets = c.fetchall()
+    conn.close()
+    subnets.sort(key=lambda s: (_vlan_sort_key(s[1]), s[2] or ''))
+
+    zip_buf = io.BytesIO()
+    with zipfile.ZipFile(zip_buf, 'w', zipfile.ZIP_DEFLATED) as zf:
+        for sid, vlan, cidr in subnets:
+            rows = get_export_records(sid)
+            folder = f"VLAN_{vlan}" if vlan else "未分类VLAN"
+            fname = f"{folder}/{_safe_filename(cidr)}.csv"
+            zf.writestr(fname, build_csv_bytes(rows))
+
+        # 额外附一份全量总表，方便直接看全部
+        zf.writestr("全部IP台账.csv", build_csv_bytes(get_export_records()))
+
+    zip_buf.seek(0)
+    resp = Response(zip_buf.read(), mimetype='application/zip')
+    resp.headers['Content-Disposition'] = (
+        f"attachment; filename*=UTF-8''{quote('IP台账_按网段导出.zip')}"
+    )
+    return resp
 
 
 @app.route('/add_subnet', methods=['POST'])
@@ -495,4 +625,4 @@ if __name__ == '__main__':
     print("  请不要关闭此窗口，关闭即停止服务。")
     print("=======================================")
     # 打包成 exe 时，建议把 debug 设为 False
-    app.run(host='0.0.0.0',debug=False, port=5000)
+    app.run(host='0.0.0.0', debug=False, port=5000)
