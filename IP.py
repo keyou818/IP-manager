@@ -478,6 +478,15 @@ def get_records(sub_id=None):
     return records
 
 
+def get_page_for_ip(ip_str, sub_id=None, per_page=15):
+    """根据 IP 在排序列表中的位置，反推出它所在的页码"""
+    records = get_records(sub_id)
+    for idx, row in enumerate(records):
+        if row[1] == ip_str:
+            return idx // per_page + 1
+    return 1
+
+
 def get_paginated_records(sub_id=None, page=1, per_page=15):
     """获取分页后的数据"""
     records = get_records(sub_id)
@@ -651,6 +660,7 @@ def import_ips():
     success_count = 0
     fail_count = 0
     fail_reasons = []
+    success_ips = []
     net = ipaddress.ip_network(sub[2], strict=False)
 
     for row_idx, row in enumerate(reader):
@@ -679,6 +689,7 @@ def import_ips():
             c.execute("INSERT INTO ip_records (ip, sub_id, owner, remark) VALUES (?, ?, ?, ?)",
                       (ip_str, sub_id, owner, remark))
             success_count += 1
+            success_ips.append(ip_str)
         except sqlite3.IntegrityError:
             fail_count += 1
             fail_reasons.append(f"第{row_idx + 1}行 '{ip_str}' 已存在")
@@ -699,7 +710,12 @@ def import_ips():
         msg = f"⚠️ 导入完成：成功 {success_count} 条，失败 {fail_count} 条。失败原因：{reasons_str}"
         msg_type = "success" if success_count > 0 else "danger"
 
-    return redirect(url_for('index', sub_id=sub_id))
+    # 跳转到第一个成功导入的 IP 所在页码；若都失败则留在第一页
+    if success_ips:
+        page = get_page_for_ip(success_ips[0], sub_id, per_page=15)
+    else:
+        page = 1
+    return redirect(url_for('index', sub_id=sub_id, page=page))
 
 
 @app.route('/export')
@@ -823,7 +839,10 @@ def add_ip():
         msg_type = "danger"
     finally:
         conn.close()
-    return redirect(url_for('index', sub_id=sub_id) if sub_id else url_for('index'))
+
+    # 计算该 IP 在列表中的页码，跳转到那一页（自动显示刚登记/冲突的 IP）
+    page = get_page_for_ip(ip, sub_id, per_page=15)
+    return redirect(url_for('index', sub_id=sub_id, page=page))
 
 
 @app.route('/edit_ip_info/<int:id>', methods=['POST'])
